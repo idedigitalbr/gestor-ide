@@ -121,7 +121,8 @@ export class IdeCrmClient {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    useIdempotency = false
+    useIdempotency = false,
+    allowCachedFallback = true
   ): Promise<T> {
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     const url = `${this.baseUrl}${normalizedPath}`;
@@ -186,7 +187,7 @@ export class IdeCrmClient {
       return payload as T;
     } catch (error) {
       // Se falhar a rede (offline / queda transitória da VPS) e houver cache anterior, resgata do cache!
-      if (this.enableCache && method === "GET") {
+      if (allowCachedFallback && this.enableCache && method === "GET") {
         const fallback = await this.cache.get<T>(cacheKey);
         if (fallback !== null) {
           return fallback;
@@ -680,10 +681,55 @@ export class IdeCrmClient {
   }): Promise<{ tasks: CrmProjectTask[] }> {
     const searchParams = new URLSearchParams();
     searchParams.set("include", "hierarchy,checklists,summary");
+    searchParams.set("limit", "100");
     if (params?.projectId) searchParams.set("projectId", params.projectId);
     if (params?.status) searchParams.set("status", params.status);
     if (params?.search) searchParams.set("search", params.search);
-    return this.request(`/projects/tasks?${searchParams.toString()}`);
+
+    type TaskPage = {
+      tasks: CrmProjectTask[];
+      meta?: { page: number; total: number; totalPages: number; hasMore: boolean };
+    };
+    const tasks: CrmProjectTask[] = [];
+    const seen = new Set<string>();
+    let expectedTotal: number | undefined;
+    for (let page = 1; page <= 10_000; page++) {
+      searchParams.set("page", String(page));
+      const result = await this.request<TaskPage>(
+        `/projects/tasks?${searchParams.toString()}`,
+        { headers: { "Cache-Control": "no-cache" } },
+        false,
+        false
+      );
+      if (!Array.isArray(result?.tasks)) {
+        throw new Error("Resposta inválida ao listar tarefas do CRM.");
+      }
+      if (page === 1 && !result.meta) return { tasks: result.tasks };
+      const meta = result.meta;
+      if (!meta || meta.page !== page || !Number.isInteger(meta.total) ||
+          !Number.isInteger(meta.totalPages) || meta.totalPages < 1 ||
+          meta.totalPages > 10_000 || meta.hasMore !== (page < meta.totalPages)) {
+        throw new Error("Paginação inválida ao listar tarefas do CRM.");
+      }
+      expectedTotal ??= meta.total;
+      if (meta.total !== expectedTotal) {
+        throw new Error("A lista de tarefas mudou durante a atualização. Tente novamente.");
+      }
+      for (const task of result.tasks) {
+        if (!task?.id || seen.has(task.id)) {
+          throw new Error("A paginação do CRM retornou tarefas duplicadas ou inválidas.");
+        }
+        seen.add(task.id);
+        tasks.push(task);
+      }
+      if (!meta.hasMore) {
+        if (tasks.length !== expectedTotal) {
+          throw new Error("A lista de tarefas do CRM está incompleta. Tente novamente.");
+        }
+        return { tasks };
+      }
+    }
+    throw new Error("Limite de páginas excedido ao listar tarefas do CRM.");
   }
 
   async createTask(input: {

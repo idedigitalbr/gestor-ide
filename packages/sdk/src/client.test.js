@@ -148,3 +148,51 @@ test("consulta calendário por projeto, participantes e disponibilidade", async 
   expect(calls[3].url).toContain("durationMinutes=60");
   expect(calls[3].url).toContain("participants=u1%2Cu2");
 });
+
+test("lista todas as páginas de tarefas preservando filtros e detalhes", async () => {
+  const pages = [];
+  globalThis.fetch = async (url) => {
+    const params = new URL(url, "http://localhost").searchParams;
+    const page = Number(params.get("page"));
+    pages.push(page);
+    expect(params.get("limit")).toBe("100");
+    expect(params.get("projectId")).toBe("p1");
+    expect(params.get("include")).toBe("hierarchy,checklists,summary");
+    return Response.json({
+      tasks: page === 1
+        ? Array.from({ length: 100 }, (_, i) => ({ id: `t${i}` }))
+        : [{ id: "t100", checklistItems: [{ id: "c1", title: "Checklist" }] }],
+      meta: { page, total: 101, totalPages: 2, hasMore: page === 1 },
+    });
+  };
+  const client = new IdeCrmClient({ baseUrl: "/api/crm", getToken: () => null });
+  const result = await client.listTasks({ projectId: "p1" });
+  expect(pages).toEqual([1, 2]);
+  expect(result.tasks).toHaveLength(101);
+  expect(result.tasks[100].checklistItems[0].id).toBe("c1");
+});
+
+test("não aceita uma lista parcial com tarefas duplicadas entre páginas", async () => {
+  globalThis.fetch = async (url) => {
+    const page = Number(new URL(url, "http://localhost").searchParams.get("page"));
+    return Response.json({
+      tasks: [{ id: "t1" }],
+      meta: { page, total: 2, totalPages: 2, hasMore: page === 1 },
+    });
+  };
+  const client = new IdeCrmClient({ baseUrl: "/api/crm", getToken: () => null });
+  await expect(client.listTasks()).rejects.toThrow("duplicadas");
+});
+
+test("não retorna uma lista parcial quando uma página falha", async () => {
+  globalThis.fetch = async (url) => {
+    const page = Number(new URL(url, "http://localhost").searchParams.get("page"));
+    if (page === 2) return Response.json({ error: "Indisponível" }, { status: 503 });
+    return Response.json({
+      tasks: [{ id: "t1" }],
+      meta: { page, total: 2, totalPages: 2, hasMore: true },
+    });
+  };
+  const client = new IdeCrmClient({ baseUrl: "/api/crm", getToken: () => null });
+  await expect(client.listTasks()).rejects.toBeInstanceOf(IdeCrmApiError);
+});

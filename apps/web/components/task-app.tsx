@@ -859,10 +859,11 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
           return reconciled.tasks;
         });
         lastBackgroundSyncRef.current = Date.now();
-      } catch {
+      } catch (error) {
         if (currentRequestId !== activeRequestIdRef.current) return;
+        console.warn("Falha na atualização das tarefas do CRM:", error instanceof Error ? error.message : "Erro desconhecido");
         if (!silent) {
-          setTasks(cached ?? []);
+          if (cached) setTasks(cached);
           setSyncError("Não foi possível atualizar as tarefas do CRM. Tente novamente.");
         }
       } finally {
