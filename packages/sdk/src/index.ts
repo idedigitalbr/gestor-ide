@@ -145,7 +145,10 @@ export class IdeCrmClient {
     const cacheKey = `crm_${normalizedPath}`;
 
     // 1. Verificação de Cache para GET (0ms Stale-While-Revalidate)
-    if (this.enableCache && method === "GET" && !headers.has("Cache-Control")) {
+    // Auth nunca entra em cache: sessão velha fazia o login "voltar" pra tela
+    // de login sem erro, porque getSession lia o estado anterior ao login.
+    const isAuthPath = normalizedPath.startsWith("/auth/");
+    if (this.enableCache && method === "GET" && !isAuthPath && !headers.has("Cache-Control")) {
       const cached = await this.cache.get<T>(cacheKey);
       if (cached !== null) {
         // Dispara revalidação silenciosa em segundo plano para manter atualizado
@@ -175,7 +178,7 @@ export class IdeCrmClient {
       }
 
       // Se for GET com sucesso, grava no cache (Memória + IndexedDB)
-      if (this.enableCache && method === "GET") {
+      if (this.enableCache && method === "GET" && !isAuthPath) {
         void this.cache.set(cacheKey, payload);
       }
 

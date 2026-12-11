@@ -62,6 +62,12 @@ export function CrmLoginView({
     setErrorMessage(null);
     try {
       await ideCrmClient.login(email.trim(), password, "IDE Gestor Web");
+      const session = await ideCrmClient.getSession();
+      if (!session.authenticated) {
+        throw new Error(
+          "O CRM aceitou o login, mas a sessão não validou em seguida. Tente novamente; se persistir, avise o suporte com este aviso."
+        );
+      }
       setPassword("");
       await onSuccessConnect();
     } catch (err) {

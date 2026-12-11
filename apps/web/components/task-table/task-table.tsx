@@ -1090,8 +1090,13 @@ export function TaskTable({
   const naturalGroups = useMemo(() => {
     if (groupBy !== "none") return null;
 
-    // Tarefas raízes (sem parentTaskId)
-    const rootTasks = tasks.filter((t) => !t.parentTaskId);
+    // Tarefas raízes: sem parentTaskId ou órfãs do filtro (a Etapa mãe foi
+    // filtrada fora, ex. filtro "Para hoje" só nas filhas). Órfã vira raiz
+    // pra não sumir da tabela contando no total sem aparecer.
+    const taskIds = new Set(tasks.map((t) => t.id));
+    const rootTasks = tasks.filter(
+      (t) => !t.parentTaskId || !taskIds.has(t.parentTaskId)
+    );
 
     // Mapear grupos livres existentes nos dados ou criados pelo usuário
     const freeGroupNames = new Set<string>(customFreeGroups);
@@ -1122,7 +1127,11 @@ export function TaskTable({
 
     const freeGroupsList = Array.from(freeGroupNames).map((name) => ({
       name,
-      tasks: tasks.filter((t) => t.customGroup === name && !t.parentTaskId),
+      tasks: tasks.filter(
+        (t) =>
+          t.customGroup === name &&
+          (!t.parentTaskId || !taskIds.has(t.parentTaskId))
+      ),
     }));
 
     return {
