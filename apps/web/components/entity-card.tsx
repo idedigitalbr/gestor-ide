@@ -29,6 +29,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { htmlToPlainText } from "@/lib/html-text";
 import { MemberAvatarContent } from "@/components/member-avatar-content";
 import {
   EntityEditExpandedModal,
@@ -292,9 +293,9 @@ export function EntityCard({
                 {displayName}
               </h3>
             </div>
-            {description?.trim() && (
+            {htmlToPlainText(description) && (
               <p className="text-[11px] text-muted-foreground line-clamp-2 leading-relaxed">
-                {description.trim()}
+                {htmlToPlainText(description)}
               </p>
             )}
           </div>
