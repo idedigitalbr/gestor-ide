@@ -34,6 +34,7 @@ import {
   useProjectMembers,
   queryKeys,
   enqueueOutboxItem,
+  clearOutboxQueue,
   subscribeIdSwap,
 } from "@/lib/query";
 import { CustomViewModal } from "@/components/custom-views/custom-view-modal";
@@ -524,9 +525,12 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
 
   // Dados sincronizados do IDE CRM via TanStack Query + Cache Local
   const queryClient = useQueryClient();
-  const { managements: queryManagements } = useManagements();
-  const { projects: queryProjects } = useProjects();
-  const { members: queryProjectMembers } = useProjectMembers(selectedProjectId);
+  const { managements: queryManagements } = useManagements(isConnectedCrm);
+  const { projects: queryProjects } = useProjects(undefined, isConnectedCrm);
+  const { members: queryProjectMembers } = useProjectMembers(
+    selectedProjectId,
+    isConnectedCrm
+  );
 
   const [managements, setManagements] = useState<CrmProjectManagement[]>(() => {
     return getCachedManagements() || [];
@@ -876,14 +880,19 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
   );
 
   // Sincronização global ultra-otimizada (paralela e sem travar a UI)
+  const syncGenerationRef = useRef(0);
   const syncWithIdeCrm = useCallback(
     async (
       projectIdFilter?: string | null,
       managementIdFilter?: string | null
     ) => {
+      const generation = ++syncGenerationRef.current;
+      const isCurrent = () => generation === syncGenerationRef.current;
       try {
         const session = await ideCrmClient.getSession();
+        if (!isCurrent()) return;
         if (!session || !session.authenticated || !session.user) {
+          queryClient.clear();
           clearGestorCache();
           setManagements([]);
           setProjects([]);
@@ -907,6 +916,8 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
         const previousUser = getCachedSession();
         if (previousUser && previousUser.id !== session.user.id) {
           clearGestorCache();
+          queryClient.clear();
+          void clearOutboxQueue().catch(() => {});
           setManagements([]);
           setProjects([]);
           setTasks([]);
@@ -920,11 +931,20 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
         const hasCached = !managementIdFilter || Boolean(projectIdFilter)
           ? Boolean(getCachedTasks(projectIdFilter ?? null)?.length)
           : false;
+        const withRetry = async <T,>(fn: () => Promise<T>): Promise<T | null> => {
+          try {
+            return await fn();
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            return fn().catch(() => null);
+          }
+        };
         const [managementsRes, projectsRes, membersRes] = await Promise.all([
-          ideCrmClient.listManagements().catch(() => null),
-          ideCrmClient.listProjects().catch(() => null),
-          ideCrmClient.listProjectMembers(projectIdFilter ?? undefined).catch(() => null),
+          withRetry(() => ideCrmClient.listManagements()),
+          withRetry(() => ideCrmClient.listProjects()),
+          withRetry(() => ideCrmClient.listProjectMembers(projectIdFilter ?? undefined)),
         ]);
+        if (!isCurrent()) return;
 
         const loadedManagements = managementsRes?.managements ?? [];
         const loadedProjects = projectsRes?.projects ?? [];
@@ -984,11 +1004,18 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
           setIsSyncingTasks(false);
         } else {
           await loadTasks(projectIdFilter ?? null, managementIdFilter ?? null, loadedProjects, hasCached);
-          if (!managementsRes || !projectsRes) {
+          // Banner só quando nada carregou; falha parcial com dado na
+          // tela é log, não alarme vermelho pro usuário
+          if (!managementsRes && !projectsRes && isCurrent()) {
             setSyncError("Não foi possível atualizar todas as gestões e projetos do CRM.");
           }
         }
+        if (isCurrent()) {
+          void queryClient.invalidateQueries({ queryKey: ["managements"] });
+          void queryClient.invalidateQueries({ queryKey: ["projects"] });
+        }
       } catch {
+        if (!isCurrent()) return;
         setIsApiReachable(false);
         isConnectedCrmRef.current = false;
         setIsConnectedCrm(false);
@@ -997,7 +1024,7 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
         setIsBootstrapping(false);
       }
     },
-    [loadTasks]
+    [loadTasks, queryClient]
   );
 
   useEffect(() => {
@@ -1036,20 +1063,29 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
     };
   }, [isConnectedCrm, isSecondaryPage, loadTasks]);
 
+  // Sync local é a fonte fresca; query persistida só entra se o sync
+  // ainda não trouxe nada. Query velha nunca vence dado recém-sincronizado.
   const effectiveManagements =
-    queryManagements && queryManagements.length > 0 ? queryManagements : managements;
-  const effectiveProjects =
-    queryProjects && queryProjects.length > 0 ? queryProjects : projects;
+    managements.length > 0 ? managements : queryManagements;
+  const effectiveProjects = projects.length > 0 ? projects : queryProjects;
 
   useEffect(() => {
     if ((!onlyMyProjects && !onlyMyManagements) || !isConnectedCrm || !currentUser?.id) return;
     const userId = currentUser.id;
     let cancelled = false;
-    void ideCrmClient.listProjectMembers().then(({ members: projectMemberList }) => {
-      if (!cancelled) setProjectMembership({ userId, projectIds: new Set(projectMemberList.filter((member) => member.userId === userId).map((member) => member.projectId)), error: false });
-    }).catch(() => {
-      if (!cancelled) setProjectMembership({ userId, projectIds: null, error: true });
-    });
+    const attempt = (triesLeft: number) => {
+      void ideCrmClient.listProjectMembers().then(({ members: projectMemberList }) => {
+        if (!cancelled) setProjectMembership({ userId, projectIds: new Set(projectMemberList.filter((member) => member.userId === userId).map((member) => member.projectId)), error: false });
+      }).catch(() => {
+        if (cancelled) return;
+        if (triesLeft > 0) {
+          setTimeout(() => { if (!cancelled) attempt(triesLeft - 1); }, 1200);
+        } else {
+          setProjectMembership({ userId, projectIds: null, error: true });
+        }
+      });
+    };
+    attempt(2);
     return () => { cancelled = true; };
   }, [onlyMyProjects, onlyMyManagements, isConnectedCrm, currentUser?.id, projects, membershipRetry]);
 
@@ -1089,7 +1125,9 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
   const visibleProjects = useMemo(() => {
     if (!onlyMyProjects || !isConnectedCrm || !currentUser?.id) return effectiveProjects;
     const projectIds = membershipForCurrentUser?.projectIds;
-    return projectIds ? effectiveProjects.filter((project) => projectIds.has(project.id)) : [];
+    // Fail-open: verificação pendente/com erro mostra tudo, nunca lista
+    // vazia por falha de checagem (banner avisa, dado não some)
+    return projectIds ? effectiveProjects.filter((project) => projectIds.has(project.id)) : effectiveProjects;
   }, [onlyMyProjects, isConnectedCrm, currentUser?.id, effectiveProjects, membershipForCurrentUser]);
 
   function updateOnlyMyManagements(value: boolean) {
@@ -1238,6 +1276,12 @@ export function TaskApp({ children }: { children: React.ReactNode }) {
     setSelectedProjectId(null);
     setTasks([]);
     clearGestorCache();
+    queryClient.clear();
+    void clearOutboxQueue().catch(() => {});
+    try {
+      localStorage.removeItem("gestor_selected_management_id");
+      localStorage.removeItem("gestor_selected_project_id");
+    } catch {}
   }
 
   // Active selected task derived reactively from current tasks state

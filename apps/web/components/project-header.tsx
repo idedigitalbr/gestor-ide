@@ -45,8 +45,11 @@ export function ProjectHeader({
 }: ProjectHeaderProps) {
   // Contagem de tarefas e cálculo do escopo completo do projeto
   const projectTasks = useMemo(() => {
-    const list = tasks.filter((t) => t.projectId === project.id);
-    return list.length > 0 ? list : tasks;
+    // Só tarefas deste projeto e confirmadas no CRM: fallback pra lista
+    // global e otimista task-* inflavam o contador com dado de outro escopo
+    return tasks.filter(
+      (t) => t.projectId === project.id && !t.id.startsWith("task-")
+    );
   }, [tasks, project.id]);
 
   const summary = useMemo(() => {

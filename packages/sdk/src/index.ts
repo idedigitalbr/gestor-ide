@@ -76,12 +76,17 @@ export class IdeCrmClient {
     this.enableCache = options.enableCache ?? (typeof window !== "undefined");
   }
 
+  private revalidating = new Set<string>();
+
   private revalidateInBackground<T>(
     url: string,
     init: RequestInit,
     headers: Headers,
     cacheKey: string
   ): void {
+    if (this.revalidating.has(cacheKey)) return;
+    this.revalidating.add(cacheKey);
+    const epoch = this.cache.getEpoch();
     void fetch(url, {
       ...init,
       headers,
@@ -90,8 +95,8 @@ export class IdeCrmClient {
       .then(async (res) => {
         if (res.ok) {
           const fresh = await res.json().catch(() => null);
-          if (fresh) {
-            await this.cache.set(cacheKey, fresh);
+          if (fresh !== null && fresh !== undefined) {
+            await this.cache.set(cacheKey, fresh, epoch);
             if (typeof window !== "undefined") {
               window.dispatchEvent(
                 new CustomEvent("ide-crm:revalidated", {
@@ -102,27 +107,31 @@ export class IdeCrmClient {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => this.revalidating.delete(cacheKey));
   }
 
-  private invalidateRelatedCaches(path: string): void {
-    if (path.includes("/tasks") || path.includes("/projects")) {
-      void this.cache.invalidatePrefix("crm_/projects");
-      void this.cache.invalidatePrefix("crm_/calendar");
-    } else if (path.includes("/calendar")) {
-      void this.cache.invalidatePrefix("crm_/calendar");
-    } else if (path.includes("/account") || path.includes("/auth")) {
-      void this.cache.clear();
-    } else if (path.includes("/settings")) {
-      void this.cache.invalidatePrefix("crm_/settings");
+  private async invalidateRelatedCaches(path: string): Promise<void> {
+    if (path.includes("/account") || path.includes("/auth")) {
+      await this.cache.clear();
+      return;
     }
+    const prefixes: string[] = [];
+    if (path.includes("/tasks") || path.includes("/projects")) {
+      prefixes.push("crm_/projects", "crm_/notifications");
+    }
+    if (path.includes("/notifications")) prefixes.push("crm_/notifications");
+    if (path.includes("/settings")) prefixes.push("crm_/settings");
+    if (path.includes("/managements")) prefixes.push("crm_/projects");
+    await Promise.all(prefixes.map((prefix) => this.cache.invalidatePrefix(prefix)));
   }
 
   private async request<T>(
     path: string,
     init: RequestInit = {},
     useIdempotency = false,
-    allowCachedFallback = true
+    allowCachedFallback = true,
+    opts: { readOnly?: boolean; idempotencyKey?: string } = {}
   ): Promise<T> {
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     const url = `${this.baseUrl}${normalizedPath}`;
@@ -138,7 +147,7 @@ export class IdeCrmClient {
     }
 
     if (useIdempotency && !headers.has("Idempotency-Key")) {
-      headers.set("Idempotency-Key", generateIdempotencyKey());
+      headers.set("Idempotency-Key", opts.idempotencyKey ?? generateIdempotencyKey());
     }
 
     const method = init.method?.toUpperCase() ?? "GET";
@@ -147,7 +156,9 @@ export class IdeCrmClient {
     // 1. Verificação de Cache para GET (0ms Stale-While-Revalidate)
     // Auth nunca entra em cache: sessão velha fazia o login "voltar" pra tela
     // de login sem erro, porque getSession lia o estado anterior ao login.
-    const isAuthPath = normalizedPath.startsWith("/auth/");
+    const isAuthPath =
+      normalizedPath.startsWith("/auth/") || normalizedPath === "/health";
+    const epoch = this.cache.getEpoch();
     if (this.enableCache && method === "GET" && !isAuthPath && !headers.has("Cache-Control")) {
       const cached = await this.cache.get<T>(cacheKey);
       if (cached !== null) {
@@ -177,21 +188,37 @@ export class IdeCrmClient {
         throw new IdeCrmApiError(response.status, errorMsg, payload);
       }
 
-      // Se for GET com sucesso, grava no cache (Memória + IndexedDB)
-      if (this.enableCache && method === "GET" && !isAuthPath) {
-        void this.cache.set(cacheKey, payload);
+      // GET com sucesso grava no cache, exceto auth/health e quem pediu
+      // no-cache (listTasks: gravar página que ninguém lê só polui o IDB)
+      if (
+        this.enableCache &&
+        method === "GET" &&
+        !isAuthPath &&
+        !headers.has("Cache-Control")
+      ) {
+        void this.cache.set(cacheKey, payload, epoch);
       }
 
-      // Se for mutação (POST/PATCH/DELETE/PUT), invalida caches relacionados
-      if (this.enableCache && method !== "GET") {
-        this.invalidateRelatedCaches(normalizedPath);
+      // Mutação invalida e ESPERA: leitura logo em seguida não pode
+      // ressuscitar a entrada velha do IndexedDB
+      if (this.enableCache && method !== "GET" && !opts.readOnly) {
+        await this.invalidateRelatedCaches(normalizedPath);
       }
 
       return payload as T;
     } catch (error) {
-      // Se falhar a rede (offline / queda transitória da VPS) e houver cache anterior, resgata do cache!
-      if (allowCachedFallback && this.enableCache && method === "GET") {
-        const fallback = await this.cache.get<T>(cacheKey);
+      // Fallback de cache só pra rede/5xx. 401/403/404 é verdade nova
+      // (sessão caiu, permissão saiu, recurso apagado): propaga, nunca
+      // mascara com dado velho. Auth nunca cai no fallback.
+      const status = error instanceof IdeCrmApiError ? error.status : null;
+      const canFallback =
+        allowCachedFallback &&
+        this.enableCache &&
+        method === "GET" &&
+        !isAuthPath &&
+        (status === null || status >= 500);
+      if (canFallback) {
+        const fallback = await this.cache.get<T>(cacheKey, Number.POSITIVE_INFINITY);
         if (fallback !== null) {
           return fallback;
         }
@@ -243,6 +270,9 @@ export class IdeCrmClient {
       await this.request("/auth/token", { method: "DELETE" });
     } finally {
       setStoredCrmToken(null);
+      // Logout limpa o cache mesmo se o DELETE falhar (401/offline):
+      // dado do usuário anterior não fica em repouso no navegador
+      await this.cache.clear().catch(() => {});
     }
   }
 
@@ -285,10 +315,13 @@ export class IdeCrmClient {
   async checkCalendarAvailability(
     input: Record<string, unknown>
   ): Promise<{ results: CrmCalendarAvailabilityResult[] }> {
-    return this.request("/projects/calendar/availability", {
-      method: "POST",
-      body: JSON.stringify(input),
-    });
+    return this.request(
+      "/projects/calendar/availability",
+      { method: "POST", body: JSON.stringify(input) },
+      false,
+      true,
+      { readOnly: true }
+    );
   }
   async suggestCalendarSlots(params: {
     start: string;
@@ -330,6 +363,11 @@ export class IdeCrmClient {
     });
   }
   async getSettings(): Promise<{ settings: Record<string, unknown> }> { return this.request("/settings"); }
+  // Leitura fresca pra read-modify-write: nunca montar o blob novo
+  // sobre settings velhos do cache (lost update de outro usuário/aba)
+  private async getSettingsFresh(): Promise<{ settings: Record<string, unknown> }> {
+    return this.request("/settings", { headers: { "Cache-Control": "no-cache" } });
+  }
   async saveSettings(settings: Record<string, unknown>): Promise<void> { await this.request("/settings", { method: "POST", body: JSON.stringify({ settings }) }); }
 
   // --------------------------------------------------------------------------
@@ -376,8 +414,8 @@ export class IdeCrmClient {
       updatedAt: new Date().toISOString(),
     }));
 
-    try {
-      const { settings } = await this.getSettings();
+    const { settings } = await this.getSettingsFresh();
+    {
       const currentMap =
         (settings?.projectCustomViews as Record<string, CustomProjectView[]> | undefined) || {};
       const updatedMap = {
@@ -389,10 +427,7 @@ export class IdeCrmClient {
         projectCustomViews: updatedMap,
       };
       await this.saveSettings(updatedSettings);
-      // Mantém o cache Local-First (RAM + IndexedDB) alinhado ao CRM
       void this.cache.set("crm_/settings", { settings: updatedSettings });
-    } catch (err) {
-      console.warn("Aviso ao persistir visualizações no CRM Settings:", err);
     }
     return { views: sanitizedViews };
   }
@@ -935,7 +970,7 @@ export class IdeCrmClient {
     }
     // 2. Tenta recuperar do CRM settings caso exista
     try {
-      const { settings } = await this.getSettings();
+      const { settings } = await this.getSettingsFresh();
       const all = (settings?.projectCanvases as Record<string, Record<string, CanvasDetail>> | undefined) || {};
       const fromRemote = all[projectId] || {};
       if (Object.keys(fromRemote).length > 0) {
@@ -952,7 +987,7 @@ export class IdeCrmClient {
 
     // 2. Tenta sincronizar com o CRM settings de forma não-bloqueante
     try {
-      const { settings } = await this.getSettings();
+      const { settings } = await this.getSettingsFresh();
       const all = (settings?.projectCanvases as Record<string, Record<string, CanvasDetail>> | undefined) || {};
       const updatedAll = { ...all, [projectId]: map };
       const updatedSettings = { ...settings, projectCanvases: updatedAll };
@@ -968,6 +1003,7 @@ export class IdeCrmClient {
     try {
       return await this.request(`/projects/${encodeURIComponent(projectId)}/canvases`);
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       // Falha na rota dedicada do CRM -> Aciona fallback resiliente
       const map = await this.getFallbackCanvasMap(projectId);
       const canvases: CanvasSummary[] = Object.values(map)
@@ -991,6 +1027,7 @@ export class IdeCrmClient {
         `/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}`
       );
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       const map = await this.getFallbackCanvasMap(projectId);
       const found = map[canvasId];
       if (found) {
@@ -1029,6 +1066,7 @@ export class IdeCrmClient {
         true
       );
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       const map = await this.getFallbackCanvasMap(projectId);
       const newId = `canvas_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const now = new Date().toISOString();
@@ -1076,6 +1114,7 @@ export class IdeCrmClient {
         }
       );
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       const map = await this.getFallbackCanvasMap(projectId);
       const found = map[canvasId] || {
         id: canvasId,
@@ -1140,6 +1179,7 @@ export class IdeCrmClient {
         true
       );
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       const map = await this.getFallbackCanvasMap(projectId);
       const original = map[canvasId] || {
         id: canvasId,
@@ -1189,6 +1229,7 @@ export class IdeCrmClient {
         }
       );
     } catch (err: any) {
+      if (err instanceof IdeCrmApiError && (err.status === 401 || err.status === 403)) throw err;
       const map = await this.getFallbackCanvasMap(projectId);
       if (map[canvasId]) {
         map[canvasId] = {

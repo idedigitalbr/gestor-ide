@@ -19,8 +19,8 @@ export function Providers({ children }: ProvidersProps) {
       client={queryClient}
       persistOptions={{
         persister: queryPersister,
-        maxAge: 1000 * 60 * 60 * 24, // 24 horas de retenção em IndexedDB
-        buster: "v1",
+        maxAge: 1000 * 60 * 60, // 1h: persistido velho não vence o sync
+        buster: "v2-sync", // expurga cache persistido da era sem dono/TTL
       }}
     >
       <ThemeProvider>

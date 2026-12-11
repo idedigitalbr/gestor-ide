@@ -37,12 +37,12 @@ export function makeQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
       queries: {
-        // Dados permanecem frescos por 5 minutos antes de buscar em background
-        staleTime: 1000 * 60 * 5,
-        // Tempo de retenção em cache (Garbage Collection / Persistência): 24 horas
-        gcTime: 1000 * 60 * 60 * 24,
-        // Evita revalidações desnecessárias ao trocar de janela
-        refetchOnWindowFocus: false,
+        // Frescor curto: dado de gestão/projeto velho na tela é dessincronia
+        staleTime: 1000 * 30,
+        // Retenção curta: cache persistido velho não pode vencer o sync
+        gcTime: 1000 * 60 * 60,
+        // Voltar pra aba revalida: é quando o usuário confere o dado
+        refetchOnWindowFocus: true,
         // 1 tentativa de retry com backoff antes de falhar
         retry: 1,
       },

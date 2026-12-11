@@ -89,3 +89,32 @@ test("resiliência offline: serve do cache se a rede falhar", async () => {
   const resOffline = await client.getProjectsDashboard();
   expect(resOffline).toEqual({ dashboard: { totalProjects: 99 } });
 });
+
+test("TTL: entrada velha é miss, não stale eterno", async () => {
+  await crmCache.set("crm_/projects/items", { projects: [] });
+  expect(await crmCache.get("crm_/projects/items", 60_000)).toEqual({ projects: [] });
+  expect(await crmCache.get("crm_/projects/items", -1)).toBeNull();
+});
+
+test("epoch: escrita de sessão anterior não ressuscita após clear", async () => {
+  const epochAntes = crmCache.getEpoch();
+  await crmCache.clear();
+  await crmCache.set("crm_/projects/items", { projects: ["velho"] }, epochAntes);
+  expect(await crmCache.get("crm_/projects/items")).toBeNull();
+});
+
+test("auth nunca cai no fallback de cache", async () => {
+  await crmCache.set("crm_/auth/token", {
+    authenticated: true,
+    user: { id: "usuario-velho" },
+  });
+  globalThis.fetch = async () =>
+    Response.json({ error: "sessão expirada" }, { status: 401 });
+  const client = new IdeCrmClient({
+    baseUrl: "/api/crm",
+    getToken: () => "token-123",
+    enableCache: true,
+  });
+  const session = await client.getSession();
+  expect(session.authenticated).toBe(false);
+});

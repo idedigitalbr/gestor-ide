@@ -6,10 +6,17 @@ export interface CacheEntry<T> {
   timestamp: number;
 }
 
+export const CACHE_TTL_MS = 60_000;
+
 export class IdeCrmCache {
   private memory = new Map<string, CacheEntry<unknown>>();
   private dbPromise: Promise<IDBDatabase | null> | null = null;
-  private readonly dbName = "ide_gestor_sdk_cache_v1";
+  // Geração do cache: clear() (login/logout) incrementa e escrita de
+  // request iniciado na geração anterior é descartada, pra dado da
+  // sessão anterior não ressuscitar depois da limpeza.
+  private epoch = 0;
+  // v2: expurga o legado da v1 (incl. /auth/token cacheado antes de 5760df7)
+  private readonly dbName = "ide_gestor_sdk_cache_v2";
   private readonly storeName = "api_cache";
 
   private getDb(): Promise<IDBDatabase | null> {
@@ -18,6 +25,14 @@ export class IdeCrmCache {
     }
     if (!this.dbPromise) {
       this.dbPromise = new Promise((resolve) => {
+        // Cache é otimização: nunca pode travar a rede. Bloqueado ou
+        // lento demais resolve null e a chamada segue sem cache.
+        const timer = setTimeout(() => resolve(null), 1500);
+        const done = (db: IDBDatabase | null) => {
+          clearTimeout(timer);
+          if (!db) this.dbPromise = null; // tenta de novo na próxima
+          resolve(db);
+        };
         try {
           const req = indexedDB.open(this.dbName, 1);
           req.onupgradeneeded = () => {
@@ -26,21 +41,27 @@ export class IdeCrmCache {
               db.createObjectStore(this.storeName);
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
+          req.onsuccess = () => done(req.result);
+          req.onerror = () => done(null);
+          req.onblocked = () => done(null);
         } catch {
-          resolve(null);
+          done(null);
         }
       });
     }
     return this.dbPromise;
   }
 
-  async get<T>(key: string): Promise<T | null> {
-    // 1. Memória RAM (ultrarrápido, ~0.001ms)
+  getEpoch(): number {
+    return this.epoch;
+  }
+
+  async get<T>(key: string, maxAgeMs: number = CACHE_TTL_MS): Promise<T | null> {
+    // 1. Memória RAM, respeitando o TTL: entrada velha é miss, não stale eterno
     const mem = this.memory.get(key);
     if (mem && mem.data !== undefined) {
-      return mem.data as T;
+      if (Date.now() - mem.timestamp <= maxAgeMs) return mem.data as T;
+      this.memory.delete(key);
     }
 
     // 2. Disco persistente via IndexedDB (~0.5ms)
@@ -53,7 +74,11 @@ export class IdeCrmCache {
         const req = store.get(key);
         req.onsuccess = () => {
           const entry = req.result as CacheEntry<T> | undefined;
-          if (entry && entry.data !== undefined) {
+          if (
+            entry &&
+            entry.data !== undefined &&
+            Date.now() - entry.timestamp <= maxAgeMs
+          ) {
             this.memory.set(key, entry);
             resolve(entry.data);
           } else {
@@ -67,7 +92,8 @@ export class IdeCrmCache {
     }
   }
 
-  async set<T>(key: string, data: T): Promise<void> {
+  async set<T>(key: string, data: T, epoch?: number): Promise<void> {
+    if (epoch !== undefined && epoch !== this.epoch) return;
     const entry: CacheEntry<T> = {
       data,
       timestamp: Date.now(),
@@ -118,6 +144,7 @@ export class IdeCrmCache {
   }
 
   async clear(): Promise<void> {
+    this.epoch++;
     this.memory.clear();
     try {
       const db = await this.getDb();

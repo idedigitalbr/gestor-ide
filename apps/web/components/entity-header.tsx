@@ -14,6 +14,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { htmlToPlainText } from "@/lib/html-text";
 import {
   Dialog,
   DialogContent,
@@ -518,7 +519,7 @@ export function EntityHeader({
                 title={canWrite ? `Clique para editar a descrição ${type === "management" ? "da gestão" : "do projeto"}` : undefined}
               >
                 <span className="truncate group-hover/desc:text-foreground/90 transition-colors">
-                  {description?.trim() ||
+                  {htmlToPlainText(description) ||
                     (type === "management"
                       ? "Sem descrição definida para esta gestão."
                       : "Sem descrição definida para este projeto.")}

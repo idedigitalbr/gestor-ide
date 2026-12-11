@@ -36,13 +36,13 @@ describe("TanStack Query Client & Keys", () => {
     ]);
   });
 
-  it("configures queryClient with 5min staleTime and 24h gcTime", () => {
+  it("configures queryClient with 30s staleTime and 1h gcTime", () => {
     const client = makeQueryClient();
     const defaults = client.getDefaultOptions();
 
-    expect(defaults.queries?.staleTime).toBe(1000 * 60 * 5);
-    expect(defaults.queries?.gcTime).toBe(1000 * 60 * 60 * 24);
-    expect(defaults.queries?.refetchOnWindowFocus).toBe(false);
+    expect(defaults.queries?.staleTime).toBe(1000 * 30);
+    expect(defaults.queries?.gcTime).toBe(1000 * 60 * 60);
+    expect(defaults.queries?.refetchOnWindowFocus).toBe(true);
     expect(defaults.queries?.retry).toBe(1);
     expect(defaults.mutations?.retry).toBe(0);
   });

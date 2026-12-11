@@ -8,14 +8,15 @@ import { queryKeys } from "./query-client";
 /**
  * Consulta todas as gestões da organização através da API remota do IDE CRM.
  */
-export function useManagements() {
+export function useManagements(enabled = true) {
   const query = useQuery({
     queryKey: queryKeys.managements(),
     queryFn: async (): Promise<CrmProjectManagement[]> => {
       const res = await ideCrmClient.listManagements();
       return res.managements || [];
     },
-    staleTime: 1000 * 60 * 5,
+    staleTime: 1000 * 30,
+    enabled,
   });
 
   return {
@@ -110,7 +111,7 @@ export function useManagementMembers(managementId: string | null | undefined) {
       return res.members || [];
     },
     enabled: Boolean(managementId),
-    staleTime: 1000 * 60 * 5,
+    staleTime: 1000 * 30,
   });
 
   return {

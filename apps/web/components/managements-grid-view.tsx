@@ -18,6 +18,7 @@ import {
   Plus,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { htmlToPlainText } from "@/lib/html-text";
 import { EntityCard } from "@/components/entity-card";
 import {
   stripManagementPrefix,
@@ -857,9 +858,9 @@ export function ManagementsGridView({
                                 {displayName}
                               </span>
                             </div>
-                            {mgmt.description?.trim() && (
+                            {htmlToPlainText(mgmt.description) && (
                               <p className="text-[11px] text-muted-foreground truncate max-w-xl">
-                                {mgmt.description.trim()}
+                                {htmlToPlainText(mgmt.description)}
                               </p>
                             )}
                           </div>
@@ -1068,9 +1069,9 @@ export function ManagementsGridView({
                         {displayName}
                       </span>
                     </div>
-                    {mgmt.description?.trim() && (
+                    {htmlToPlainText(mgmt.description) && (
                       <p className="text-[11px] text-muted-foreground truncate max-w-xl">
-                        {mgmt.description.trim()}
+                        {htmlToPlainText(mgmt.description)}
                       </p>
                     )}
                   </div>

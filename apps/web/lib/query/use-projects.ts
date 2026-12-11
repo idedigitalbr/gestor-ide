@@ -8,14 +8,15 @@ import { queryKeys } from "./query-client";
 /**
  * Consulta todos os projetos da organização ou filtra por busca.
  */
-export function useProjects(search?: string) {
+export function useProjects(search?: string, enabled = true) {
   const query = useQuery({
     queryKey: ["projects", "list", search ?? ""],
     queryFn: async (): Promise<CrmProject[]> => {
       const res = await ideCrmClient.listProjects(search);
       return res.projects || [];
     },
-    staleTime: 1000 * 60 * 5,
+    staleTime: 1000 * 30,
+    enabled,
   });
 
   return {
@@ -109,14 +110,15 @@ export function useDeleteProject() {
 /**
  * Consulta membros de um projeto ou todos os membros da organização.
  */
-export function useProjectMembers(projectId?: string | null) {
+export function useProjectMembers(projectId?: string | null, enabled = true) {
   const query = useQuery({
     queryKey: queryKeys.projectMembers(projectId),
     queryFn: async (): Promise<CrmProjectMember[]> => {
       const res = await ideCrmClient.listProjectMembers(projectId ?? undefined);
       return res.members || [];
     },
-    staleTime: 1000 * 60 * 5,
+    staleTime: 1000 * 30,
+    enabled,
   });
 
   return {
